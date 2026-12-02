@@ -1,8 +1,9 @@
 #ifndef WAYCOMP_DIAG_H
 #define WAYCOMP_DIAG_H
 
-#include <stdint.h>
+#include <pthread.h>
 #include <stddef.h>
+#include <stdint.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -17,6 +18,7 @@ typedef enum waycomp_render_backend {
 } waycomp_render_backend_t;
 
 typedef struct waycomp_diag_counters {
+    pthread_mutex_t lock;
     uint64_t total_frames;
     uint64_t dropped_frames;
     uint64_t cpu_copies_last_frame;
@@ -39,6 +41,8 @@ void waycomp_diag_init(waycomp_diag_counters_t *diag,
                        waycomp_render_backend_t backend,
                        const char *gpu_name);
 
+void waycomp_diag_destroy(waycomp_diag_counters_t *diag);
+
 void waycomp_diag_record_frame(waycomp_diag_counters_t *diag,
                                uint64_t cpu_copies,
                                uint64_t gpu_copies,
@@ -47,8 +51,13 @@ void waycomp_diag_record_frame(waycomp_diag_counters_t *diag,
                                int dropped);
 
 void waycomp_diag_record_import_failure(waycomp_diag_counters_t *diag, int err_code);
+void waycomp_diag_set_resident_bytes(waycomp_diag_counters_t *diag, uint64_t bytes);
+void waycomp_diag_set_backend(waycomp_diag_counters_t *diag,
+                              waycomp_render_backend_t backend,
+                              const char *gpu_name);
+uint64_t waycomp_diag_next_frame_seq(waycomp_diag_counters_t *diag);
 const char *waycomp_backend_name(waycomp_render_backend_t backend);
-int waycomp_diag_format_json(const waycomp_diag_counters_t *diag, char *buf, size_t buf_sz);
+int waycomp_diag_format_json(waycomp_diag_counters_t *diag, char *buf, size_t buf_sz);
 
 #ifdef __cplusplus
 }

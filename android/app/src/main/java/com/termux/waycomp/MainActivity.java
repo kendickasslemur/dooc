@@ -8,11 +8,10 @@ import android.content.Intent;
 import android.content.res.Configuration;
 import android.os.Bundle;
 import android.view.View;
-import android.view.WindowInsets;
-import android.view.WindowInsetsController;
 
 public final class MainActivity extends Activity {
     private WaycompSurfaceView surfaceView;
+    private String lastSyncedClip = "";
 
     static {
         System.loadLibrary("waycomp_jni");
@@ -33,6 +32,11 @@ public final class MainActivity extends Activity {
         super.onWindowFocusChanged(hasFocus);
         if (hasFocus) {
             applyImmersiveFullscreen();
+            String clip = readClipboardText();
+            if (!clip.isEmpty() && !clip.equals(lastSyncedClip)) {
+                lastSyncedClip = clip;
+                nativeSendClipboardText(clip);
+            }
         }
     }
 
@@ -64,4 +68,15 @@ public final class MainActivity extends Activity {
         CharSequence text = clip.getItemAt(0).coerceToText(this);
         return text != null ? text.toString() : "";
     }
+
+    public void writeClipboardText(String text) {
+        if (text == null) return;
+        ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+        if (cm != null) {
+            lastSyncedClip = text;
+            cm.setPrimaryClip(ClipData.newPlainText("Termux:Waycomp", text));
+        }
+    }
+
+    private native void nativeSendClipboardText(String text);
 }

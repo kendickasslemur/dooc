@@ -5,17 +5,22 @@ set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
 set(CMAKE_C_EXTENSIONS OFF)
 
+find_package(Threads REQUIRED)
+
 add_library(waycomp_core STATIC
     src/ipc_wire.c
     src/drm_virt.c
     src/damage_ring.c
     src/diag_counters.c
+    src/wl_surface_state.c
+    src/dmabuf_validator.c
 )
 target_include_directories(waycomp_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_compile_options(waycomp_core PRIVATE -Wall -Wextra -Werror)
+target_link_libraries(waycomp_core PUBLIC Threads::Threads)
 
 find_package(PkgConfig QUIET)
-if(PkgConfig_FOUND)
+if(NOT ANDROID AND PkgConfig_FOUND)
     pkg_check_modules(WAYLAND_SERVER wayland-server)
     pkg_check_modules(VULKAN vulkan)
 endif()

@@ -6,7 +6,7 @@ import android.view.Choreographer;
 import android.view.InputDevice;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
-import android.view.SurfaceControl;
+import android.view.Surface;
 import android.view.SurfaceHolder;
 import android.view.SurfaceView;
 
@@ -16,14 +16,20 @@ public final class WaycompSurfaceView extends SurfaceView
     private static final int PTR_MOTION = 1;
     private static final int PTR_RELATIVE = 2;
     private static final int PTR_BUTTON = 3;
+    private static final int PTR_AXIS = 4;
     private static final int TOUCH_DOWN = 1;
     private static final int TOUCH_UP = 2;
     private static final int TOUCH_MOTION = 3;
     private static final int TOUCH_FRAME = 4;
     private static final int TOUCH_CANCEL = 5;
 
+    private static final int EVDEV_BTN_LEFT = 0x110;
+    private static final int EVDEV_BTN_RIGHT = 0x111;
+    private static final int EVDEV_BTN_MIDDLE = 0x112;
+
     private boolean surfaceActive = false;
     private long vsyncSeq = 0;
+    private int lastButtonState = 0;
 
     public WaycompSurfaceView(Context context) {
         super(context);
@@ -34,8 +40,7 @@ public final class WaycompSurfaceView extends SurfaceView
 
     @Override
     public void surfaceCreated(SurfaceHolder holder) {
-        SurfaceControl sc = getSurfaceControl();
-        surfaceActive = nativeInitSurfaceControl(sc);
+        surfaceActive = nativeInitSurfaceControl(holder.getSurface());
         if (surfaceActive) {
             Choreographer.getInstance().postFrameCallback(this);
         }
@@ -60,9 +65,11 @@ public final class WaycompSurfaceView extends SurfaceView
     private void notifyDisplayMetrics(int widthPx, int heightPx) {
         if (widthPx <= 0 || heightPx <= 0) return;
         DisplayMetrics dm = getResources().getDisplayMetrics();
-        int physWmm = Math.round((widthPx / dm.xdpi) * 25.4f);
-        int physHmm = Math.round((heightPx / dm.ydpi) * 25.4f);
-        int scale120 = Math.round(dm.density * 120.0f);
+        float xdpi = dm.xdpi > 10.0f ? dm.xdpi : 360.0f;
+        float ydpi = dm.ydpi > 10.0f ? dm.ydpi : 360.0f;
+        int physWmm = Math.max(1, Math.round((widthPx / xdpi) * 25.4f));
+        int physHmm = Math.max(1, Math.round((heightPx / ydpi) * 25.4f));
+        int scale120 = Math.max(60, Math.round(dm.density * 120.0f));
         float hz = getDisplay() != null ? getDisplay().getRefreshRate() : 60.0f;
         nativeSendOutputConfig(widthPx, heightPx, physWmm, physHmm, Math.round(hz * 1000.0f), scale120, 0);
     }
@@ -76,6 +83,50 @@ public final class WaycompSurfaceView extends SurfaceView
         Choreographer.getInstance().postFrameCallback(this);
     }
 
+    private void dispatchMouseButtons(int timeMs, int newState) {
+        int changed = newState ^ lastButtonState;
+        if ((changed & MotionEvent.BUTTON_PRIMARY) != 0) {
+            nativeSendPointerEvent(timeMs, PTR_BUTTON, 0, 0, EVDEV_BTN_LEFT,
+                    (newState & MotionEvent.BUTTON_PRIMARY) != 0 ? 1 : 0);
+        }
+        if ((changed & MotionEvent.BUTTON_SECONDARY) != 0) {
+            nativeSendPointerEvent(timeMs, PTR_BUTTON, 0, 0, EVDEV_BTN_RIGHT,
+                    (newState & MotionEvent.BUTTON_SECONDARY) != 0 ? 1 : 0);
+        }
+        if ((changed & MotionEvent.BUTTON_TERTIARY) != 0) {
+            nativeSendPointerEvent(timeMs, PTR_BUTTON, 0, 0, EVDEV_BTN_MIDDLE,
+                    (newState & MotionEvent.BUTTON_TERTIARY) != 0 ? 1 : 0);
+        }
+        lastButtonState = newState;
+    }
+
+    @Override
+    public boolean onGenericMotionEvent(MotionEvent event) {
+        if ((event.getSource() & InputDevice.SOURCE_MOUSE) != InputDevice.SOURCE_MOUSE) {
+            return super.onGenericMotionEvent(event);
+        }
+        int timeMs = (int) event.getEventTime();
+        int action = event.getActionMasked();
+        if (action == MotionEvent.ACTION_HOVER_MOVE) {
+            nativeSendPointerEvent(timeMs, PTR_MOTION, event.getX(), event.getY(), 0, 0);
+            return true;
+        } else if (action == MotionEvent.ACTION_SCROLL) {
+            float vscroll = event.getAxisValue(MotionEvent.AXIS_VSCROLL);
+            float hscroll = event.getAxisValue(MotionEvent.AXIS_HSCROLL);
+            if (vscroll != 0f) {
+                nativeSendPointerEvent(timeMs, PTR_AXIS, 0, -vscroll * 15.0, 0, 0);
+            }
+            if (hscroll != 0f) {
+                nativeSendPointerEvent(timeMs, PTR_AXIS, hscroll * 15.0, 0, 1, 0);
+            }
+            return true;
+        } else if (action == MotionEvent.ACTION_BUTTON_PRESS || action == MotionEvent.ACTION_BUTTON_RELEASE) {
+            dispatchMouseButtons(timeMs, event.getButtonState());
+            return true;
+        }
+        return super.onGenericMotionEvent(event);
+    }
+
     @Override
     public boolean onTouchEvent(MotionEvent event) {
         int action = event.getActionMasked();
@@ -84,8 +135,11 @@ public final class WaycompSurfaceView extends SurfaceView
         if ((event.getSource() & InputDevice.SOURCE_MOUSE) == InputDevice.SOURCE_MOUSE) {
             nativeSendPointerEvent(timeMs, PTR_MOTION, event.getX(), event.getY(), 0, 0);
             if (action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_UP) {
-                nativeSendPointerEvent(timeMs, PTR_BUTTON, 0, 0, 0x110 /* BTN_LEFT */,
-                        action == MotionEvent.ACTION_DOWN ? 1 : 0);
+                int mask = event.getButtonState();
+                if (action == MotionEvent.ACTION_DOWN && mask == 0) {
+                    mask = MotionEvent.BUTTON_PRIMARY;
+                }
+                dispatchMouseButtons(timeMs, mask);
             }
             return true;
         }
@@ -133,12 +187,20 @@ public final class WaycompSurfaceView extends SurfaceView
 
     @Override
     public boolean dispatchKeyEvent(KeyEvent event) {
-        int state = (event.getAction() == KeyEvent.ACTION_DOWN) ? 1 : 0;
-        nativeSendKeyEvent((int) event.getEventTime(), event.getScanCode(), state, event.getMetaState());
+        int action = event.getAction();
+        if (action != KeyEvent.ACTION_DOWN && action != KeyEvent.ACTION_UP) {
+            return super.dispatchKeyEvent(event);
+        }
+        int evdev = InputDispatcher.toEvdevKeycode(event);
+        if (evdev <= 0) {
+            return super.dispatchKeyEvent(event);
+        }
+        int state = (action == KeyEvent.ACTION_DOWN) ? 1 : 0;
+        nativeSendKeyEvent((int) event.getEventTime(), evdev, state, event.getMetaState());
         return true;
     }
 
-    private native boolean nativeInitSurfaceControl(SurfaceControl surfaceControl);
+    private native boolean nativeInitSurfaceControl(Surface surface);
     private native void nativeDestroySurfaceControl();
     private native void nativeSendOutputConfig(
             int widthPx, int heightPx, int physWmm, int physHmm,

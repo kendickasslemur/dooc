@@ -15,14 +15,23 @@ interface RepoNode {
   children?: RepoNode[];
 }
 
-function isAllowedRelativePath(relPath: string): boolean {
-  if (!relPath || relPath.includes('\0')) return false;
+function resolveAllowedPath(relPath: string): { normalized: string; absPath: string } | null {
+  if (!relPath || relPath.includes('\0')) return null;
   const normalized = path.posix.normalize(relPath).replace(/^\/+/, '');
   const top = normalized.split('/')[0];
-  if (!ALLOWED_ROOTS.includes(top)) return false;
+  if (!ALLOWED_ROOTS.includes(top)) return null;
   const abs = path.resolve(ROOT_DIR, normalized);
   const rootPrefix = path.resolve(ROOT_DIR, top);
-  return abs === rootPrefix || abs.startsWith(rootPrefix + path.sep);
+  if (abs !== rootPrefix && !abs.startsWith(rootPrefix + path.sep)) {
+    return null;
+  }
+  if (!fs.existsSync(abs)) return null;
+  const realAbs = fs.realpathSync(abs);
+  const realRoot = fs.realpathSync(rootPrefix);
+  if (realAbs !== realRoot && !realAbs.startsWith(realRoot + path.sep)) {
+    return null;
+  }
+  return { normalized, absPath: realAbs };
 }
 
 function buildTree(relDir: string): RepoNode[] {
@@ -73,18 +82,18 @@ async function startServer() {
   });
 
   app.get('/api/repo/file', (req, res) => {
-    const relPath = typeof req.query.path === 'string' ? req.query.path : '';
-    if (!isAllowedRelativePath(relPath)) {
-      res.status(400).json({ error: 'Invalid or disallowed file path.' });
+    const rawPath = typeof req.query.path === 'string' ? req.query.path : '';
+    const resolved = resolveAllowedPath(rawPath);
+    if (!resolved) {
+      res.status(400).json({ error: 'Invalid, disallowed, or missing file path.' });
       return;
     }
-    const absPath = path.resolve(ROOT_DIR, relPath);
-    if (!fs.existsSync(absPath) || !fs.statSync(absPath).isFile()) {
+    if (!fs.statSync(resolved.absPath).isFile()) {
       res.status(404).json({ error: 'File not found.' });
       return;
     }
-    const content = fs.readFileSync(absPath, 'utf-8');
-    res.json({ path: relPath, content });
+    const content = fs.readFileSync(resolved.absPath, 'utf-8');
+    res.json({ path: resolved.normalized, content });
   });
 
   app.get('/api/host-probe', (_req, res) => {

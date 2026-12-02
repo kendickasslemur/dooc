@@ -16,6 +16,13 @@ int waycomp_ipc_validate_header(const waycomp_ipc_header_t *hdr) {
     return 0;
 }
 
+static void close_fd_array(const int *fds, size_t count) {
+    if (!fds) return;
+    for (size_t i = 0; i < count; i++) {
+        if (fds[i] >= 0) close(fds[i]);
+    }
+}
+
 static int send_exact(int sock_fd, const void *buf, size_t len, const int *fds, size_t fd_count) {
     const uint8_t *p = (const uint8_t *)buf;
     size_t sent = 0;
@@ -34,6 +41,9 @@ static int send_exact(int sock_fd, const void *buf, size_t len, const int *fds, 
         uint8_t cbuf[CMSG_SPACE(sizeof(int) * WAYCOMP_MAX_FDS_PER_MSG)];
         if (!sent_fds && fds && fd_count > 0) {
             if (fd_count > WAYCOMP_MAX_FDS_PER_MSG) return -EMSGSIZE;
+            for (size_t i = 0; i < fd_count; i++) {
+                if (fds[i] < 0) return -EBADF;
+            }
             memset(cbuf, 0, sizeof(cbuf));
             msg.msg_control = cbuf;
             msg.msg_controllen = CMSG_SPACE(sizeof(int) * fd_count);
@@ -61,7 +71,11 @@ int waycomp_ipc_send_msg(int sock_fd,
                          const void *payload,
                          const int *fds,
                          size_t fd_count) {
-    if (!hdr) return -EINVAL;
+    if (sock_fd < 0 || !hdr) return -EINVAL;
+    /* Check fd_count BEFORE narrowing cast to uint32_t to prevent truncation bypass. */
+    if (fd_count > WAYCOMP_MAX_FDS_PER_MSG) return -EMSGSIZE;
+    if (fd_count > 0 && !fds) return -EINVAL;
+
     waycomp_ipc_header_t wire = *hdr;
     wire.fd_count = (uint32_t)fd_count;
     int v = waycomp_ipc_validate_header(&wire);
@@ -76,6 +90,27 @@ int waycomp_ipc_send_msg(int sock_fd,
         if (rc != 0) return rc;
     }
     return 0;
+}
+
+static void drain_cmsg_fds(struct msghdr *msg,
+                           int *out_fds,
+                           size_t max_fds,
+                           size_t *fds_received) {
+    for (struct cmsghdr *cmsg = CMSG_FIRSTHDR(msg); cmsg; cmsg = CMSG_NXTHDR(msg, cmsg)) {
+        if (cmsg->cmsg_level == SOL_SOCKET && cmsg->cmsg_type == SCM_RIGHTS) {
+            if (cmsg->cmsg_len < CMSG_LEN(0)) continue;
+            size_t data_len = cmsg->cmsg_len - CMSG_LEN(0);
+            size_t count = data_len / sizeof(int);
+            const int *rfds = (const int *)CMSG_DATA(cmsg);
+            for (size_t i = 0; i < count; i++) {
+                if (out_fds && *fds_received < max_fds) {
+                    out_fds[(*fds_received)++] = rfds[i];
+                } else if (rfds[i] >= 0) {
+                    close(rfds[i]);
+                }
+            }
+        }
+    }
 }
 
 static int recv_exact(int sock_fd, void *buf, size_t len, int *out_fds, size_t max_fds, size_t *out_fd_count) {
@@ -95,7 +130,7 @@ static int recv_exact(int sock_fd, void *buf, size_t len, int *out_fds, size_t m
         msg.msg_iovlen = 1;
 
         uint8_t cbuf[CMSG_SPACE(sizeof(int) * WAYCOMP_MAX_FDS_PER_MSG)];
-        if (first_call && out_fds && max_fds > 0) {
+        if (first_call) {
             memset(cbuf, 0, sizeof(cbuf));
             msg.msg_control = cbuf;
             msg.msg_controllen = sizeof(cbuf);
@@ -104,27 +139,19 @@ static int recv_exact(int sock_fd, void *buf, size_t len, int *out_fds, size_t m
         ssize_t n = recvmsg(sock_fd, &msg, MSG_CMSG_CLOEXEC);
         if (n < 0) {
             if (errno == EINTR) continue;
+            close_fd_array(out_fds, fds_received);
             return -errno;
         }
-        if (n == 0) return (got == 0) ? -ECONNRESET : -EPROTO;
+        if (n == 0) {
+            close_fd_array(out_fds, fds_received);
+            return (got == 0) ? -ECONNRESET : -EPROTO;
+        }
 
         if (first_call && msg.msg_controllen > 0) {
+            drain_cmsg_fds(&msg, out_fds, max_fds, &fds_received);
             if (msg.msg_flags & MSG_CTRUNC) {
+                close_fd_array(out_fds, fds_received);
                 return -EMSGSIZE;
-            }
-            for (struct cmsghdr *cmsg = CMSG_FIRSTHDR(&msg); cmsg; cmsg = CMSG_NXTHDR(&msg, cmsg)) {
-                if (cmsg->cmsg_level == SOL_SOCKET && cmsg->cmsg_type == SCM_RIGHTS) {
-                    size_t data_len = cmsg->cmsg_len - CMSG_LEN(0);
-                    size_t count = data_len / sizeof(int);
-                    const int *rfds = (const int *)CMSG_DATA(cmsg);
-                    for (size_t i = 0; i < count; i++) {
-                        if (fds_received < max_fds) {
-                            out_fds[fds_received++] = rfds[i];
-                        } else {
-                            close(rfds[i]);
-                        }
-                    }
-                }
             }
         }
         first_call = false;
@@ -142,30 +169,30 @@ int waycomp_ipc_recv_msg(int sock_fd,
                          int *out_fds,
                          size_t max_fds,
                          size_t *out_fd_count) {
-    if (!out_hdr) return -EINVAL;
+    if (sock_fd < 0 || !out_hdr) return -EINVAL;
     size_t fds = 0;
     int rc = recv_exact(sock_fd, out_hdr, sizeof(*out_hdr), out_fds, max_fds, &fds);
     if (rc != 0) return rc;
 
     int v = waycomp_ipc_validate_header(out_hdr);
     if (v != 0) {
-        for (size_t i = 0; i < fds; i++) close(out_fds[i]);
+        close_fd_array(out_fds, fds);
         return v;
     }
 
     if (out_hdr->payload_size > max_payload) {
-        for (size_t i = 0; i < fds; i++) close(out_fds[i]);
+        close_fd_array(out_fds, fds);
         return -ENOBUFS;
     }
 
     if (out_hdr->payload_size > 0) {
         if (!out_payload) {
-            for (size_t i = 0; i < fds; i++) close(out_fds[i]);
+            close_fd_array(out_fds, fds);
             return -EINVAL;
         }
         rc = recv_exact(sock_fd, out_payload, out_hdr->payload_size, NULL, 0, NULL);
         if (rc != 0) {
-            for (size_t i = 0; i < fds; i++) close(out_fds[i]);
+            close_fd_array(out_fds, fds);
             return rc;
         }
     }

@@ -14,13 +14,24 @@ if [ ! -S "${PARENT_SOCK}" ]; then
     exit 1
 fi
 
-# Determine renderer defaults based on compositor requirements:
-# SwayFX and Wayfire require GLES2 (via Zink over Turnip) for SceneFX/effects.
+# Per-compositor validated rendering & backend presets:
+# - Labwc, Sway, MangoWC: native Vulkan renderer on Turnip (or GLES2 via Zink)
+# - SwayFX, Wayfire, Hyprland: GLES2/EGL required (Zink over Turnip)
 case "${COMPOSITOR}" in
-    swayfx|wayfire|Hyprland)
+    swayfx|wayfire)
         WLR_RENDERER_DEFAULT="gles2"
         ;;
+    Hyprland|hyprland)
+        WLR_RENDERER_DEFAULT="gles2"
+        export AQ_BACKEND="wayland"
+        export AQ_NO_MODIFIERS="${AQ_NO_MODIFIERS:-1}"
+        export HYPRLAND_NO_SD_NOTIFY=1
+        ;;
+    labwc|sway|mangowm|mango)
+        WLR_RENDERER_DEFAULT="vulkan"
+        ;;
     *)
+        echo "[termux-waycomp] Warning: unknown compositor '${COMPOSITOR}', defaulting to WLR_RENDERER=vulkan." >&2
         WLR_RENDERER_DEFAULT="vulkan"
         ;;
 esac
@@ -32,7 +43,8 @@ exec proot-distro login "${DISTRO}" \
         WAYLAND_DISPLAY=wayland-host-0 \
         WLR_BACKENDS=wayland \
         WLR_RENDERER="${WLR_RENDERER:-${WLR_RENDERER_DEFAULT}}" \
-        AQ_BACKEND=wayland \
+        AQ_BACKEND="${AQ_BACKEND:-wayland}" \
+        AQ_NO_MODIFIERS="${AQ_NO_MODIFIERS:-1}" \
         HYPRLAND_NO_SD_NOTIFY=1 \
         MESA_LOADER_DRIVER_OVERRIDE="${MESA_LOADER_DRIVER_OVERRIDE:-kgsl}" \
         GALLIUM_DRIVER="${GALLIUM_DRIVER:-zink}" \

@@ -1,14 +1,20 @@
 #define _GNU_SOURCE
 #include "waycomp_damage.h"
 #include "waycomp_diag.h"
+#include "waycomp_dmabuf.h"
 #include "waycomp_drm_virt.h"
 #include "waycomp_ipc.h"
+#include "waycomp_wl.h"
 
 #include <assert.h>
 #include <errno.h>
+#include <limits.h>
+#include <pthread.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 
 static void test_ipc_roundtrip_with_scm_rights(void) {
@@ -65,7 +71,7 @@ static void test_ipc_roundtrip_with_scm_rights(void) {
     close(sv[1]);
 }
 
-static void test_ipc_rejects_bad_magic(void) {
+static void test_ipc_rejects_bad_magic_and_truncation(void) {
     waycomp_ipc_header_t bad = {
         .magic = 0xDEADBEEFu,
         .version = WAYCOMP_IPC_VERSION,
@@ -75,14 +81,32 @@ static void test_ipc_rejects_bad_magic(void) {
         .seq = 1
     };
     assert(waycomp_ipc_validate_header(&bad) == -EPROTO);
+
+    int sv[2];
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+    waycomp_ipc_header_t ok = {
+        .magic = WAYCOMP_IPC_MAGIC,
+        .version = WAYCOMP_IPC_VERSION,
+        .type = WAYCOMP_MSG_HELLO,
+        .payload_size = 0,
+        .fd_count = 0,
+        .seq = 2
+    };
+    int dummy = 0;
+    /* Attempt 64-bit fd_count truncation bypass: (1ULL << 32) + 1 */
+    size_t huge_fd_count = ((size_t)1 << 32) + 1;
+    if (sizeof(size_t) > 4) {
+        assert(waycomp_ipc_send_msg(sv[0], &ok, NULL, &dummy, huge_fd_count) == -EMSGSIZE);
+    }
+    close(sv[0]);
+    close(sv[1]);
 }
 
-static void test_damage_coalescing(void) {
+static void test_damage_coalescing_and_overflow(void) {
     waycomp_damage_ring_t ring;
     waycomp_damage_init(&ring, 1080, 2340);
     waycomp_damage_reset(&ring);
 
-    /* Add 18 rects -> must coalesce into 1 bounding box after exceeding 16 */
     for (int i = 0; i < 18; i++) {
         waycomp_damage_add(&ring, i * 10, i * 20, 15, 25);
     }
@@ -94,41 +118,192 @@ static void test_damage_coalescing(void) {
     assert(out[0].y == 0);
     assert(out[0].width == 17 * 10 + 15);
     assert(out[0].height == 17 * 20 + 25);
+
+    /* Integer overflow regression check under UBSan */
+    waycomp_damage_reset(&ring);
+    waycomp_damage_add(&ring, INT32_MAX - 10, 0, 500, 500);
+    waycomp_damage_add(&ring, -50, -50, INT32_MAX, 100);
+    count = waycomp_damage_export(&ring, out, WAYCOMP_MAX_DAMAGE_RECTS);
+    assert(count == 1);
+    assert(out[0].x == 0);
+    assert(out[0].y == 0);
+    assert(out[0].width == 1080);
+    assert(out[0].height == 50);
+}
+
+static void test_dmabuf_validator_bounds_and_overflow(void) {
+    waycomp_drm_caps_t caps;
+    waycomp_drm_probe_caps(&caps);
+
+    int fds[2];
+    assert(pipe(fds) == 0);
+
+    waycomp_dmabuf_params_t p = {
+        .width = 1080,
+        .height = 2340,
+        .drm_fourcc = WAYCOMP_DRM_FORMAT_ARGB8888,
+        .num_planes = 1,
+    };
+    p.planes[0] = (waycomp_dmabuf_plane_t){
+        .fd = fds[0],
+        .offset = 0,
+        .stride = 1080 * 4,
+        .modifier = WAYCOMP_DRM_FORMAT_MOD_LINEAR
+    };
+    assert(waycomp_dmabuf_validate_params(&caps, &p) == 0);
+
+    /* Stride * height overflow */
+    p.planes[0].stride = 0xFFFFFFFFu;
+    p.height = 100;
+    assert(waycomp_dmabuf_validate_params(&caps, &p) == -EOVERFLOW);
+
+    /* Undersized stride */
+    p.height = 100;
+    p.planes[0].stride = 100;
+    assert(waycomp_dmabuf_validate_params(&caps, &p) == -EINVAL);
+
+    /* Unsupported format */
+    p.planes[0].stride = 1080 * 4;
+    p.drm_fourcc = WAYCOMP_FOURCC('N', 'O', 'P', 'E');
+    assert(waycomp_dmabuf_validate_params(&caps, &p) == -ENOTSUP);
+
+    close(fds[0]);
+    close(fds[1]);
 }
 
 static void test_honest_drm_caps(void) {
     waycomp_drm_caps_t caps;
     waycomp_drm_probe_caps(&caps);
-    /* Must NEVER fabricate KMS master availability */
     assert(caps.drm_kms_master_available == false);
     assert(waycomp_drm_is_format_supported(&caps, WAYCOMP_DRM_FORMAT_ARGB8888, WAYCOMP_DRM_FORMAT_MOD_LINEAR));
     assert(!waycomp_drm_is_format_supported(&caps, WAYCOMP_FOURCC('B', 'A', 'D', '0'), WAYCOMP_DRM_FORMAT_MOD_LINEAR));
 }
 
-static void test_diag_counters_json(void) {
-    waycomp_diag_counters_t diag;
-    waycomp_diag_init(&diag, WAYCOMP_BACKEND_DMABUF_VK_AHB, "Turnip Adreno (TM) 640");
-    waycomp_diag_record_frame(&diag, 0, 1, 16000, 4000, 0);
-    waycomp_diag_record_frame(&diag, 0, 1, 16800, 4800, 1);
+static void test_surface_double_buffer_and_fds(void) {
+    waycomp_wl_surface_t surf;
+    waycomp_surface_init(&surf, 1, 1080, 2340);
 
-    assert(diag.total_frames == 2);
-    assert(diag.dropped_frames == 1);
+    int p1[2], p2[2], f1[2];
+    assert(pipe(p1) == 0);
+    assert(pipe(p2) == 0);
+    assert(pipe(f1) == 0);
+
+    waycomp_surface_attach_pending(&surf, true, p1[0], 1080, 2340, 4320,
+                                   WAYCOMP_DRM_FORMAT_ARGB8888, WAYCOMP_DRM_FORMAT_MOD_LINEAR);
+    waycomp_surface_set_acquire_fence(&surf, f1[0]);
+    /* Replacing pending buffer before commit must close p1[0] cleanly */
+    waycomp_surface_attach_pending(&surf, true, p2[0], 1080, 2340, 4320,
+                                   WAYCOMP_DRM_FORMAT_ARGB8888, WAYCOMP_DRM_FORMAT_MOD_LINEAR);
+    waycomp_surface_commit(&surf);
+    assert(surf.commit_seq == 1);
+    assert(surf.current.buffer_fd == p2[0]);
+    assert(surf.pending.buffer_fd == -1);
+    assert(waycomp_surface_ack_configure(&surf, 1) == 0);
+    assert(waycomp_surface_ack_configure(&surf, 999) == -EINVAL);
+
+    waycomp_surface_destroy(&surf);
+    close(p1[1]);
+    close(p2[1]);
+    close(f1[1]);
+}
+
+typedef struct race_ctx {
+    waycomp_diag_counters_t *diag;
+    waycomp_ahb_pool_t *pool;
+} race_ctx_t;
+
+static void test_ahb_pool_exhaustion_and_overflow(void) {
+    waycomp_diag_counters_t diag;
+    waycomp_diag_init(&diag, WAYCOMP_BACKEND_UNINITIALIZED, "probe");
+    waycomp_diag_set_backend(&diag, WAYCOMP_BACKEND_DMABUF_VK_AHB, "Turnip \"Adreno\" 640");
+
+    waycomp_ahb_pool_t pool;
+    waycomp_ahb_pool_init(&pool, &diag);
+
+    uint64_t ids[WAYCOMP_AHB_POOL_CAP];
+    for (int i = 0; i < WAYCOMP_AHB_POOL_CAP; i++) {
+        int slot = waycomp_ahb_pool_acquire(&pool, 1080, 2340, WAYCOMP_DRM_FORMAT_ARGB8888, &ids[i]);
+        assert(slot >= 0);
+    }
+
+    /* All WAYCOMP_AHB_POOL_CAP slots in flight -> must fail cleanly with -EBUSY */
+    uint64_t extra_id = 0;
+    assert(waycomp_ahb_pool_acquire(&pool, 1080, 2340, WAYCOMP_DRM_FORMAT_ARGB8888, &extra_id) == -EBUSY);
+
+    /* Release slot 0 and reacquire -> reuses cached buffer_id */
+    assert(waycomp_ahb_pool_release(&pool, ids[0], -1) == 0);
+    uint64_t reused_id = 0;
+    assert(waycomp_ahb_pool_acquire(&pool, 1080, 2340, WAYCOMP_DRM_FORMAT_ARGB8888, &reused_id) >= 0);
+    assert(reused_id == ids[0]);
+
+    /* 64-bit byte size overflow check */
+    assert(waycomp_ahb_pool_acquire(&pool, UINT32_MAX, UINT32_MAX, WAYCOMP_DRM_FORMAT_ARGB8888, &extra_id) == -EOVERFLOW);
+
+    waycomp_ahb_pool_destroy(&pool);
+    waycomp_diag_destroy(&diag);
+}
+
+static void *worker_frames_and_pool(void *arg) {
+    race_ctx_t *ctx = (race_ctx_t *)arg;
+    for (int i = 0; i < 200; i++) {
+        uint64_t buf_id = 0;
+        (void)waycomp_diag_next_frame_seq(ctx->diag);
+        int slot = waycomp_ahb_pool_acquire(
+            ctx->pool, 1080, 2340, WAYCOMP_DRM_FORMAT_ARGB8888, &buf_id);
+        waycomp_diag_record_frame(ctx->diag, 0, 1, 16667, 4100, 0);
+        if (slot >= 0) {
+            waycomp_ahb_pool_release(ctx->pool, buf_id, -1);
+        }
+    }
+    return NULL;
+}
+
+static void *worker_json_reader(void *arg) {
+    race_ctx_t *ctx = (race_ctx_t *)arg;
+    char buf[1024];
+    for (int i = 0; i < 200; i++) {
+        int n = waycomp_diag_format_json(ctx->diag, buf, sizeof(buf));
+        assert(n > 0);
+    }
+    return NULL;
+}
+
+static void test_multithreaded_diag_and_pool_tsan(void) {
+    waycomp_diag_counters_t diag;
+    waycomp_diag_init(&diag, WAYCOMP_BACKEND_DMABUF_VK_AHB, "Turnip \"Adreno\" 640");
+    waycomp_ahb_pool_t pool;
+    waycomp_ahb_pool_init(&pool, &diag);
+
+    race_ctx_t ctx = { .diag = &diag, .pool = &pool };
+    pthread_t t1, t2, t3;
+    assert(pthread_create(&t1, NULL, worker_frames_and_pool, &ctx) == 0);
+    assert(pthread_create(&t2, NULL, worker_frames_and_pool, &ctx) == 0);
+    assert(pthread_create(&t3, NULL, worker_json_reader, &ctx) == 0);
+    pthread_join(t1, NULL);
+    pthread_join(t2, NULL);
+    pthread_join(t3, NULL);
+
+    assert(diag.total_frames == 400);
     assert(diag.total_cpu_copies == 0);
-    assert(diag.total_gpu_copies == 2);
+    assert(diag.total_gpu_copies == 400);
 
     char json[1024];
-    int n = waycomp_diag_format_json(&diag, json, sizeof(json));
-    assert(n > 0);
-    assert(strstr(json, "\"backend\":\"DMABUF_VK_BLIT_AHB\"") != NULL);
-    assert(strstr(json, "\"cpu_copies_last_frame\":0") != NULL);
+    assert(waycomp_diag_format_json(&diag, json, sizeof(json)) > 0);
+    assert(strstr(json, "Turnip \\\"Adreno\\\" 640") != NULL);
+
+    waycomp_ahb_pool_destroy(&pool);
+    waycomp_diag_destroy(&diag);
 }
 
 int main(void) {
     test_ipc_roundtrip_with_scm_rights();
-    test_ipc_rejects_bad_magic();
-    test_damage_coalescing();
+    test_ipc_rejects_bad_magic_and_truncation();
+    test_damage_coalescing_and_overflow();
+    test_dmabuf_validator_bounds_and_overflow();
     test_honest_drm_caps();
-    test_diag_counters_json();
-    printf("All termux-waycomp C11 core unit tests passed.\n");
+    test_surface_double_buffer_and_fds();
+    test_ahb_pool_exhaustion_and_overflow();
+    test_multithreaded_diag_and_pool_tsan();
+    printf("All termux-waycomp C11 core & concurrency tests passed.\n");
     return 0;
 }

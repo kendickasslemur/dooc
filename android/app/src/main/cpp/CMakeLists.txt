@@ -4,16 +4,19 @@ project(waycomp_android LANGUAGES C CXX)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
+get_filename_component(REPO_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../../../../.." ABSOLUTE)
+
 add_library(waycomp_jni SHARED
     waycomp_jni.cpp
     ahb_presenter.cpp
-    ../../../../termux-waycomp/src/ipc_wire.c
-    ../../../../termux-waycomp/src/diag_counters.c
+    vk_renderer.cpp
+    ${REPO_ROOT}/termux-waycomp/src/ipc_wire.c
+    ${REPO_ROOT}/termux-waycomp/src/diag_counters.c
 )
 
 target_include_directories(waycomp_jni PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}
-    ${CMAKE_CURRENT_SOURCE_DIR}/../../../../termux-waycomp/include
+    ${REPO_ROOT}/termux-waycomp/include
 )
 
 find_library(ANDROID_LIB android)
