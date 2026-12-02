@@ -1,5 +1,6 @@
 import express from 'express';
 import fs from 'fs';
+import os from 'os';
 import path from 'path';
 import { execFile } from 'child_process';
 import { createServer as createViteServer } from 'vite';
@@ -102,11 +103,14 @@ async function startServer() {
     const ashmem = fs.existsSync('/dev/ashmem');
     const ctlBin = '/tmp/wc-build/termux-waycomp';
 
+    const kernelRelease = os.release();
+
     if (fs.existsSync(ctlBin)) {
       execFile(ctlBin, ['doctor'], { timeout: 2000 }, (err, stdout, stderr) => {
         res.json({
           platform: process.platform,
           arch: process.arch,
+          kernelRelease,
           kgslAccessible: kgsl,
           renderNodeAccessible: renderNode,
           ashmemAccessible: ashmem,
@@ -120,6 +124,7 @@ async function startServer() {
     res.json({
       platform: process.platform,
       arch: process.arch,
+      kernelRelease,
       kgslAccessible: kgsl,
       renderNodeAccessible: renderNode,
       ashmemAccessible: ashmem,

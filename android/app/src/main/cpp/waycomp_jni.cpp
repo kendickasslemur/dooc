@@ -16,6 +16,58 @@ static std::mutex g_ipc_mu;
 static int g_client_fd = -1;
 static uint64_t g_seq = 1;
 
+static std::mutex g_activity_mu;
+static JavaVM *g_jvm = nullptr;
+static jobject g_activity_ref = nullptr;
+static jmethodID g_write_clip_mid = nullptr;
+
+static void dispatch_clipboard_to_android(const char *utf8, size_t len) {
+    if (!utf8 || len == 0) return;
+    JavaVM *vm = nullptr;
+    jobject act_local = nullptr;
+    jmethodID mid = nullptr;
+    JNIEnv *env = nullptr;
+    bool attached = false;
+
+    {
+        std::lock_guard<std::mutex> lock(g_activity_mu);
+        vm = g_jvm;
+        if (!vm || !g_activity_ref || !g_write_clip_mid) return;
+    }
+
+    jint get_rc = vm->GetEnv(reinterpret_cast<void **>(&env), JNI_VERSION_1_6);
+    if (get_rc == JNI_EDETACHED) {
+        if (vm->AttachCurrentThread(&env, nullptr) != JNI_OK) {
+            return;
+        }
+        attached = true;
+    } else if (get_rc != JNI_OK) {
+        return;
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(g_activity_mu);
+        if (g_activity_ref && g_write_clip_mid) {
+            act_local = env->NewLocalRef(g_activity_ref);
+            mid = g_write_clip_mid;
+        }
+    }
+    if (act_local && mid) {
+        jsize jlen = static_cast<jsize>(len);
+        jbyteArray jbytes = env->NewByteArray(jlen);
+        if (jbytes) {
+            env->SetByteArrayRegion(jbytes, 0, jlen, reinterpret_cast<const jbyte *>(utf8));
+            env->CallVoidMethod(act_local, mid, jbytes);
+            env->DeleteLocalRef(jbytes);
+        }
+        if (env->ExceptionCheck()) {
+            env->ExceptionClear();
+        }
+    }
+    if (act_local) env->DeleteLocalRef(act_local);
+    if (attached) vm->DetachCurrentThread();
+}
+
 static void send_ipc_packet(waycomp_msg_type_t type,
                             const void *payload,
                             uint32_t size,
@@ -55,6 +107,44 @@ void waycomp_jni_send_frame_release(uint64_t buffer_id,
 }
 
 extern "C" {
+
+JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm, void * /*reserved*/) {
+    std::lock_guard<std::mutex> lock(g_activity_mu);
+    g_jvm = vm;
+    return JNI_VERSION_1_6;
+}
+
+JNIEXPORT void JNICALL
+Java_com_termux_waycomp_MainActivity_nativeRegisterActivity(
+        JNIEnv *env, jobject thiz) {
+    std::lock_guard<std::mutex> lock(g_activity_mu);
+    if (g_activity_ref) {
+        env->DeleteGlobalRef(g_activity_ref);
+        g_activity_ref = nullptr;
+    }
+    g_activity_ref = env->NewGlobalRef(thiz);
+    jclass cls = env->GetObjectClass(thiz);
+    if (cls) {
+        g_write_clip_mid = env->GetMethodID(
+            cls, "writeClipboardTextFromNative", "([B)V");
+        if (env->ExceptionCheck()) {
+            env->ExceptionClear();
+            g_write_clip_mid = nullptr;
+        }
+        env->DeleteLocalRef(cls);
+    }
+}
+
+JNIEXPORT void JNICALL
+Java_com_termux_waycomp_MainActivity_nativeUnregisterActivity(
+        JNIEnv *env, jobject /*thiz*/) {
+    std::lock_guard<std::mutex> lock(g_activity_mu);
+    if (g_activity_ref) {
+        env->DeleteGlobalRef(g_activity_ref);
+        g_activity_ref = nullptr;
+    }
+    g_write_clip_mid = nullptr;
+}
 
 JNIEXPORT jboolean JNICALL
 Java_com_termux_waycomp_WaycompSurfaceView_nativeInitSurfaceControl(
@@ -206,6 +296,11 @@ Java_com_termux_waycomp_WaycompService_nativeAttachIpcFd(
             int fence_fd = (fd_count > 0) ? fds[0] : -1;
             waycomp_presenter_commit(commit, fence_fd);
             for (size_t i = 1; i < fd_count; i++) close(fds[i]);
+        } else if (hdr.type == WAYCOMP_MSG_CLIPBOARD_SET &&
+                   hdr.payload_size > 0 && hdr.payload_size <= WAYCOMP_MAX_PAYLOAD_BYTES) {
+            dispatch_clipboard_to_android(
+                reinterpret_cast<const char *>(payload), hdr.payload_size);
+            for (size_t i = 0; i < fd_count; i++) close(fds[i]);
         } else {
             for (size_t i = 0; i < fd_count; i++) close(fds[i]);
         }

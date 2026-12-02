@@ -31,12 +31,15 @@ typedef struct waycomp_format_entry {
 } waycomp_format_entry_t;
 
 typedef struct waycomp_drm_caps {
+    bool kgsl_node_exists;
     bool kgsl_node_accessible;
     bool drm_render_node_accessible;
     bool drm_kms_master_available; /* Always false without root/custom kernel */
     bool ashmem_accessible;
     bool memfd_available;
     bool proot_detected;
+    bool vulkan_loader_found;
+    bool turnip_icd_found;
     bool explicit_sync_supported;
     bool dmabuf_import_supported;
     bool ahb_export_supported;

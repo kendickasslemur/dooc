@@ -8,6 +8,7 @@ import android.content.Intent;
 import android.content.res.Configuration;
 import android.os.Bundle;
 import android.view.View;
+import java.nio.charset.StandardCharsets;
 
 public final class MainActivity extends Activity {
     private WaycompSurfaceView surfaceView;
@@ -23,8 +24,15 @@ public final class MainActivity extends Activity {
         surfaceView = new WaycompSurfaceView(this);
         setContentView(surfaceView);
 
+        nativeRegisterActivity();
         startForegroundService(new Intent(this, WaycompService.class));
         applyImmersiveFullscreen();
+    }
+
+    @Override
+    protected void onDestroy() {
+        nativeUnregisterActivity();
+        super.onDestroy();
     }
 
     @Override
@@ -78,5 +86,13 @@ public final class MainActivity extends Activity {
         }
     }
 
+    public void writeClipboardTextFromNative(final byte[] utf8Bytes) {
+        if (utf8Bytes == null) return;
+        final String text = new String(utf8Bytes, StandardCharsets.UTF_8);
+        runOnUiThread(() -> writeClipboardText(text));
+    }
+
+    private native void nativeRegisterActivity();
+    private native void nativeUnregisterActivity();
     private native void nativeSendClipboardText(String text);
 }

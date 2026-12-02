@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { FileText, Folder, Terminal, RefreshCw } from 'lucide-react';
+import { FileText, Folder, Terminal, RefreshCw, Info, Smartphone, Copy, Check } from 'lucide-react';
 
 interface RepoNode {
   name: string;
@@ -12,6 +12,7 @@ interface RepoNode {
 interface HostProbeResult {
   platform: string;
   arch: string;
+  kernelRelease?: string;
   kgslAccessible: boolean;
   renderNodeAccessible: boolean;
   ashmemAccessible: boolean;
@@ -22,6 +23,8 @@ interface HostProbeResult {
 interface SourceDoctorViewProps {
   initialFilePath?: string | null;
 }
+
+const TERMUX_DOCTOR_CMD = 'termux-waycomp doctor';
 
 export const SourceDoctorView: React.FC<SourceDoctorViewProps> = ({ initialFilePath }) => {
   const [tree, setTree] = useState<RepoNode[]>([]);
@@ -35,6 +38,7 @@ export const SourceDoctorView: React.FC<SourceDoctorViewProps> = ({ initialFileP
 
   const [probe, setProbe] = useState<HostProbeResult | null>(null);
   const [probing, setProbing] = useState<boolean>(false);
+  const [copiedCmd, setCopiedCmd] = useState<boolean>(false);
 
   useEffect(() => {
     if (initialFilePath) {
@@ -87,6 +91,14 @@ export const SourceDoctorView: React.FC<SourceDoctorViewProps> = ({ initialFileP
     runProbe();
   }, []);
 
+  const handleCopyTermuxCmd = () => {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(TERMUX_DOCTOR_CMD).catch(() => {});
+    }
+    setCopiedCmd(true);
+    window.setTimeout(() => setCopiedCmd(false), 1800);
+  };
+
   const renderNodes = (nodes: RepoNode[], depth = 0): React.ReactNode => {
     return nodes.map((node) => {
       if (node.kind === 'dir') {
@@ -126,6 +138,8 @@ export const SourceDoctorView: React.FC<SourceDoctorViewProps> = ({ initialFileP
     });
   };
 
+  const isNonAndroidHost = probe && !probe.kgslAccessible && !probe.renderNodeAccessible;
+
   return (
     <div className="space-y-6">
       {/* Live Host Probe & Doctor Section */}
@@ -136,7 +150,7 @@ export const SourceDoctorView: React.FC<SourceDoctorViewProps> = ({ initialFileP
               Native Source Inspector &amp; Host Environment Probe
             </h1>
             <p className="mt-1 text-sm text-slate-600">
-              Live output from the compiled C11 <code className="font-mono text-xs">termux-waycomp doctor</code> binary in this container, alongside the full native codebase.
+              Executes the compiled C11 <code className="font-mono text-xs">termux-waycomp doctor</code> binary on the <strong>web workbench server host</strong>, alongside the native repository source tree.
             </p>
           </div>
           <button
@@ -150,17 +164,82 @@ export const SourceDoctorView: React.FC<SourceDoctorViewProps> = ({ initialFileP
           </button>
         </div>
 
-        <div className="bg-slate-950 text-slate-100 rounded-lg p-4 font-mono text-xs overflow-x-auto">
-          <div className="flex items-center gap-2 text-slate-400 mb-2 pb-2 border-b border-slate-800">
-            <Terminal className="w-3.5 h-3.5" />
-            <span>
-              termux-waycomp doctor · host={probe?.platform ?? '...'} / {probe?.arch ?? '...'} · exit=
-              {probe?.doctorExitCode ?? 'n/a'}
-            </span>
+        {isNonAndroidHost && (
+          <div className="flex items-start gap-3 p-3.5 rounded-lg border border-blue-200 bg-blue-50 text-xs text-blue-950">
+            <Info className="w-4 h-4 text-blue-700 shrink-0 mt-0.5" />
+            <div className="space-y-1">
+              <div className="font-semibold">
+                Why /dev/kgsl-3d0 shows unavailable in this browser probe
+              </div>
+              <p className="text-blue-900 leading-relaxed">
+                This panel probes the <strong>cloud/server container running the web workbench</strong> ({probe.platform} / {probe.arch}
+                {probe.kernelRelease ? ` · kernel ${probe.kernelRelease}` : ''}), which does not expose Qualcomm Adreno kernel nodes.
+                On your Android device inside Termux (aarch64), <code className="font-mono">/dev/kgsl-3d0</code> is writable and{' '}
+                <code className="font-mono">termux-waycomp doctor</code> exits <code className="font-mono">0</code> with{' '}
+                <code className="font-mono">turnip-kgsl</code>.
+              </p>
+            </div>
           </div>
-          <pre className="whitespace-pre leading-relaxed" data-testid="doctor-output">
-            {probe?.doctorOutput || 'Running probe...'}
-          </pre>
+        )}
+
+        <div className="grid grid-cols-1 xl:grid-cols-12 gap-4 items-stretch">
+          <div className="xl:col-span-7 bg-slate-950 text-slate-100 rounded-lg p-4 font-mono text-xs min-w-0">
+            <div className="flex items-center justify-between gap-2 text-slate-400 mb-2 pb-2 border-b border-slate-800">
+              <span className="flex items-center gap-2 min-w-0">
+                <Terminal className="w-3.5 h-3.5 shrink-0" />
+                <span className="truncate">
+                  Workbench Container Probe · {probe?.platform ?? '...'} / {probe?.arch ?? '...'} · exit=
+                  {probe?.doctorExitCode ?? 'n/a'}
+                </span>
+              </span>
+            </div>
+            <pre className="whitespace-pre-wrap break-words leading-relaxed" data-testid="doctor-output">
+              {probe?.doctorOutput || 'Running probe...'}
+            </pre>
+          </div>
+
+          <div className="xl:col-span-5 border border-slate-200 bg-slate-50 rounded-lg p-4 flex flex-col justify-between gap-3 min-w-0">
+            <div className="space-y-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2 text-xs font-semibold text-slate-900">
+                  <Smartphone className="w-4 h-4 text-slate-700 shrink-0" />
+                  <span>Run Directly on Your Phone (Termux ARM64)</span>
+                </div>
+                <button
+                  type="button"
+                  onClick={handleCopyTermuxCmd}
+                  aria-label="Copy Termux doctor command"
+                  className="inline-flex items-center gap-1 px-2 py-1 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded hover:bg-slate-100 transition-colors shrink-0"
+                >
+                  {copiedCmd ? <Check className="w-3 h-3 text-emerald-700" /> : <Copy className="w-3 h-3" />}
+                  <span>{copiedCmd ? 'Copied' : 'Copy'}</span>
+                </button>
+              </div>
+              <p className="text-xs text-slate-600 leading-relaxed">
+                Install the <code className="font-mono">termux-waycomp-android-arm64</code> CI artifact in Termux and run{' '}
+                <code className="font-mono font-semibold text-slate-800">{TERMUX_DOCTOR_CMD}</code> to verify your Adreno GPU &amp; Turnip stack directly on-device.
+              </p>
+              <div className="bg-slate-900 text-emerald-300 rounded p-3 font-mono text-[11px] leading-relaxed overflow-x-auto">
+                <div># Expected on Redmi K20 Pro (Termux) · exit=0</div>
+                <div className="text-slate-300 mt-1 whitespace-pre">{`  /dev/kgsl-3d0 (Adreno GPU) : accessible (rw)
+  Vulkan loader (libvulkan)  : found
+  Mesa Turnip ICD (freedreno): found
+  AHardwareBuffer NDK ABI    : supported
+  Active GPU candidate       : turnip-kgsl`}</div>
+              </div>
+            </div>
+
+            <div className="border-t border-slate-200 pt-2.5 space-y-1.5">
+              <div className="text-[11px] font-semibold uppercase tracking-wide text-slate-500">
+                On-Device Quick Launch Sequence
+              </div>
+              <div className="bg-white border border-slate-200 rounded p-2.5 font-mono text-[11px] text-slate-700 space-y-1">
+                <div>1. termux-waycomp doctor</div>
+                <div>2. termux-waycomp start</div>
+                <div>3. termux-waycomp launch archlinux labwc</div>
+              </div>
+            </div>
+          </div>
         </div>
       </section>
 

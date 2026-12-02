@@ -24,6 +24,7 @@ jobs:
             termux-waycomp/src/diag_counters.c \
             termux-waycomp/src/wl_surface_state.c \
             termux-waycomp/src/dmabuf_validator.c \
+            termux-waycomp/src/vk_ahb_bridge.c \
             termux-waycomp/tests/test_core.c -lpthread -o /tmp/test_core_asan
           /tmp/test_core_asan
       - name: Build & Test with ThreadSanitizer (TSan)
@@ -35,6 +36,7 @@ jobs:
             termux-waycomp/src/diag_counters.c \
             termux-waycomp/src/wl_surface_state.c \
             termux-waycomp/src/dmabuf_validator.c \
+            termux-waycomp/src/vk_ahb_bridge.c \
             termux-waycomp/tests/test_core.c -lpthread -o /tmp/test_core_tsan
           /tmp/test_core_tsan
       - name: Check Launcher Script Syntax

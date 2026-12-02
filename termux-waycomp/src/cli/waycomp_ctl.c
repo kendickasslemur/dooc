@@ -83,12 +83,21 @@ static int cmd_doctor(void) {
     waycomp_drm_caps_t caps;
     waycomp_drm_probe_caps(&caps);
 
+    const char *kgsl_status = "unavailable";
+    if (caps.kgsl_node_accessible) {
+        kgsl_status = "accessible (rw)";
+    } else if (caps.kgsl_node_exists) {
+        kgsl_status = "present but permission denied (check Termux/SELinux)";
+    }
+
     printf("termux-waycomp doctor — Host Capability Report\n");
     printf("------------------------------------------------------------\n");
     printf("  proot container detected   : %s\n", caps.proot_detected ? "yes" : "no");
-    printf("  /dev/kgsl-3d0 (Adreno GPU) : %s\n", caps.kgsl_node_accessible ? "accessible (rw)" : "unavailable");
+    printf("  /dev/kgsl-3d0 (Adreno GPU) : %s\n", kgsl_status);
     printf("  /dev/dri/renderD128        : %s\n", caps.drm_render_node_accessible ? "accessible (rw)" : "restricted/absent");
     printf("  DRM KMS Master             : %s (expected on Android)\n", caps.drm_kms_master_available ? "yes" : "no");
+    printf("  Vulkan loader (libvulkan)  : %s\n", caps.vulkan_loader_found ? "found" : "not found");
+    printf("  Mesa Turnip ICD (freedreno): %s\n", caps.turnip_icd_found ? "found" : "not found");
     printf("  memfd_create               : %s\n", caps.memfd_available ? "supported" : "unavailable");
     printf("  /dev/ashmem                : %s\n", caps.ashmem_accessible ? "accessible" : "unavailable");
     printf("  AHardwareBuffer NDK ABI    : %s\n", caps.ahb_export_supported ? "supported" : "non-android host build");
@@ -99,8 +108,8 @@ static int cmd_doctor(void) {
 
     if (!caps.kgsl_node_accessible && !caps.drm_render_node_accessible) {
         fprintf(stderr,
-                "\n[WARN] No hardware GPU node (/dev/kgsl-3d0 or /dev/dri/renderD128) is writable.\n"
-                "       Hardware acceleration requires /dev/kgsl-3d0 + Turnip.\n"
+                "\n[WARN] No hardware GPU node (/dev/kgsl-3d0 or /dev/dri/renderD128) is writable on this host.\n"
+                "       Hardware acceleration requires /dev/kgsl-3d0 + Turnip on the Android device.\n"
                 "       Software rendering will NOT be enabled silently.\n");
         return 1;
     }

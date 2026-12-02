@@ -26,6 +26,7 @@ void waycomp_jni_send_frame_release(uint64_t buffer_id,
                                     uint32_t dropped);
 
 bool waycomp_vk_fallback_init(ANativeWindow *window);
+int waycomp_vk_fallback_present(AHardwareBuffer *ahb, uint32_t width, uint32_t height, int acquire_fence_fd);
 void waycomp_vk_fallback_release();
 
 struct CachedAhb {
@@ -159,14 +160,29 @@ public:
 
     int presentFrame(const waycomp_msg_frame_commit_t &commit, int acquire_fence_fd) {
         std::lock_guard<std::mutex> lock(mu_);
-        if (!child_sc_ || !child_sc_->sc) {
-            if (acquire_fence_fd >= 0) close(acquire_fence_fd);
-            return -ENODEV;
-        }
         auto it = cache_.find(commit.buffer_id);
         if (it == cache_.end() || !it->second.buffer) {
             if (acquire_fence_fd >= 0) close(acquire_fence_fd);
             return -ENOENT;
+        }
+
+        if (using_vk_fallback_) {
+            uint64_t prev_id = active_buffer_id_;
+            active_buffer_id_ = commit.buffer_id;
+            int vk_rc = waycomp_vk_fallback_present(
+                it->second.buffer, it->second.width, it->second.height, acquire_fence_fd);
+            if (prev_id != 0) {
+                waycomp_jni_send_frame_release(prev_id, commit.frame_seq, 0ULL, -1, 0);
+            }
+            if (vk_rc == 0) {
+                waycomp_diag_record_frame(&diag_, 0, 1, 16667, 4500, 0);
+            }
+            return vk_rc;
+        }
+
+        if (!child_sc_ || !child_sc_->sc) {
+            if (acquire_fence_fd >= 0) close(acquire_fence_fd);
+            return -ENODEV;
         }
 
         ASurfaceTransaction *tx = ASurfaceTransaction_create();

@@ -23,6 +23,7 @@ typedef struct waycomp_ahb_pool_slot {
     uint64_t byte_size;
     bool allocated;
     bool in_flight_surfaceflinger;
+    bool sent_to_android;
     int release_fence_fd;
     void *native_handle; /* AHardwareBuffer* on Android, NULL on non-Android */
 } waycomp_ahb_pool_slot_t;
@@ -71,6 +72,10 @@ int waycomp_ahb_pool_acquire(waycomp_ahb_pool_t *pool,
                              uint32_t height,
                              uint32_t drm_fourcc,
                              uint64_t *out_buffer_id);
+
+void waycomp_ahb_pool_reset_registrations(waycomp_ahb_pool_t *pool);
+bool waycomp_ahb_pool_is_sent(waycomp_ahb_pool_t *pool, int slot_idx, uint64_t buffer_id);
+void waycomp_ahb_pool_mark_sent(waycomp_ahb_pool_t *pool, int slot_idx, uint64_t buffer_id, bool sent);
 
 /* Marks a buffer_id as released by SurfaceFlinger with optional release_fence_fd (ownership transferred). */
 int waycomp_ahb_pool_release(waycomp_ahb_pool_t *pool, uint64_t buffer_id, int release_fence_fd);

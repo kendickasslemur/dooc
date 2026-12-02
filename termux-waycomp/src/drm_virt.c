@@ -21,6 +21,44 @@ static bool check_rw_device(const char *path) {
     return access(path, R_OK | W_OK) == 0;
 }
 
+static bool probe_any_readable(const char *const *paths, size_t count) {
+    for (size_t i = 0; i < count; i++) {
+        if (paths[i] && paths[i][0] && access(paths[i], R_OK) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool probe_vulkan_loader(void) {
+    static const char *const k_loader_paths[] = {
+        "/data/data/com.termux/files/usr/lib/libvulkan.so",
+        "/data/data/com.termux/files/usr/lib/libvulkan.so.1",
+        "/system/lib64/libvulkan.so",
+        "/usr/lib/aarch64-linux-gnu/libvulkan.so.1",
+        "/usr/lib/x86_64-linux-gnu/libvulkan.so.1",
+        "/usr/lib/libvulkan.so.1"
+    };
+    return probe_any_readable(k_loader_paths, sizeof(k_loader_paths) / sizeof(k_loader_paths[0]));
+}
+
+static bool probe_turnip_icd(void) {
+    const char *env_icd = getenv("VK_ICD_FILENAMES");
+    if (env_icd && env_icd[0] && access(env_icd, R_OK) == 0) {
+        return true;
+    }
+    const char *env_drv = getenv("VK_DRIVER_FILES");
+    if (env_drv && env_drv[0] && access(env_drv, R_OK) == 0) {
+        return true;
+    }
+    static const char *const k_turnip_icds[] = {
+        "/data/data/com.termux/files/usr/share/vulkan/icd.d/freedreno_icd.aarch64.json",
+        "/usr/share/vulkan/icd.d/freedreno_icd.aarch64.json",
+        "/etc/vulkan/icd.d/freedreno_icd.aarch64.json"
+    };
+    return probe_any_readable(k_turnip_icds, sizeof(k_turnip_icds) / sizeof(k_turnip_icds[0]));
+}
+
 static bool probe_memfd_support(void) {
 #ifdef SYS_memfd_create
     int fd = (int)syscall(SYS_memfd_create, "waycomp_probe", 0);
@@ -72,6 +110,7 @@ void waycomp_drm_probe_caps(waycomp_drm_caps_t *caps) {
     if (!caps) return;
     memset(caps, 0, sizeof(*caps));
 
+    caps->kgsl_node_exists = (access("/dev/kgsl-3d0", F_OK) == 0);
     caps->kgsl_node_accessible = check_rw_device("/dev/kgsl-3d0");
     caps->drm_render_node_accessible = check_rw_device("/dev/dri/renderD128");
     /* Never lie about KMS master: Android SurfaceFlinger owns display hardware. */
@@ -79,6 +118,8 @@ void waycomp_drm_probe_caps(waycomp_drm_caps_t *caps) {
     caps->ashmem_accessible = check_rw_device("/dev/ashmem");
     caps->memfd_available = probe_memfd_support();
     caps->proot_detected = detect_proot_env();
+    caps->vulkan_loader_found = probe_vulkan_loader();
+    caps->turnip_icd_found = probe_turnip_icd();
 
 #ifdef __ANDROID__
     caps->ahb_export_supported = true;

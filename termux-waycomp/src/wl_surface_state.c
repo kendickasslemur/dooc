@@ -30,6 +30,7 @@ void waycomp_ahb_pool_destroy(waycomp_ahb_pool_t *pool) {
         close_fd_safe(&pool->slots[i].release_fence_fd);
         pool->slots[i].allocated = false;
         pool->slots[i].in_flight_surfaceflinger = false;
+        pool->slots[i].sent_to_android = false;
         pool->slots[i].byte_size = 0;
     }
     if (pool->diag) {
@@ -94,6 +95,7 @@ int waycomp_ahb_pool_acquire(waycomp_ahb_pool_t *pool,
         slot->drm_fourcc = drm_fourcc;
         slot->byte_size = total_bytes;
         slot->allocated = true;
+        slot->sent_to_android = false;
     }
 
     close_fd_safe(&slot->release_fence_fd);
@@ -111,6 +113,34 @@ int waycomp_ahb_pool_acquire(waycomp_ahb_pool_t *pool,
 
     pthread_mutex_unlock(&pool->lock);
     return chosen;
+}
+
+void waycomp_ahb_pool_reset_registrations(waycomp_ahb_pool_t *pool) {
+    if (!pool) return;
+    pthread_mutex_lock(&pool->lock);
+    for (int i = 0; i < WAYCOMP_AHB_POOL_CAP; i++) {
+        pool->slots[i].sent_to_android = false;
+    }
+    pthread_mutex_unlock(&pool->lock);
+}
+
+bool waycomp_ahb_pool_is_sent(waycomp_ahb_pool_t *pool, int slot_idx, uint64_t buffer_id) {
+    if (!pool || slot_idx < 0 || slot_idx >= WAYCOMP_AHB_POOL_CAP) return false;
+    pthread_mutex_lock(&pool->lock);
+    bool sent = pool->slots[slot_idx].allocated &&
+                pool->slots[slot_idx].buffer_id == buffer_id &&
+                pool->slots[slot_idx].sent_to_android;
+    pthread_mutex_unlock(&pool->lock);
+    return sent;
+}
+
+void waycomp_ahb_pool_mark_sent(waycomp_ahb_pool_t *pool, int slot_idx, uint64_t buffer_id, bool sent) {
+    if (!pool || slot_idx < 0 || slot_idx >= WAYCOMP_AHB_POOL_CAP) return;
+    pthread_mutex_lock(&pool->lock);
+    if (pool->slots[slot_idx].allocated && pool->slots[slot_idx].buffer_id == buffer_id) {
+        pool->slots[slot_idx].sent_to_android = sent;
+    }
+    pthread_mutex_unlock(&pool->lock);
 }
 
 int waycomp_ahb_pool_release(waycomp_ahb_pool_t *pool, uint64_t buffer_id, int release_fence_fd) {

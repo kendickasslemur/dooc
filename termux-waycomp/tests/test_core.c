@@ -4,6 +4,7 @@
 #include "waycomp_dmabuf.h"
 #include "waycomp_drm_virt.h"
 #include "waycomp_ipc.h"
+#include "waycomp_vk_bridge.h"
 #include "waycomp_wl.h"
 
 #include <assert.h>
@@ -295,6 +296,110 @@ static void test_multithreaded_diag_and_pool_tsan(void) {
     waycomp_diag_destroy(&diag);
 }
 
+static void test_vk_bridge_submit_and_release(void) {
+    setenv("WAYCOMP_ALLOW_SW_RENDER", "1", 1);
+
+    waycomp_diag_counters_t diag;
+    waycomp_diag_init(&diag, WAYCOMP_BACKEND_UNINITIALIZED, "init");
+
+    int sv[2];
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+
+    waycomp_vk_bridge_t bridge;
+    assert(waycomp_vk_bridge_init(&bridge, sv[0], &diag) == 0);
+
+    int dmabuf_pipe[2];
+    int fence_pipe[2];
+    assert(pipe(dmabuf_pipe) == 0);
+    assert(pipe(fence_pipe) == 0);
+
+    waycomp_dmabuf_params_t p = {
+        .width = 1080,
+        .height = 2340,
+        .drm_fourcc = WAYCOMP_DRM_FORMAT_ARGB8888,
+        .num_planes = 1,
+    };
+    p.planes[0] = (waycomp_dmabuf_plane_t){
+        .fd = dmabuf_pipe[0],
+        .offset = 0,
+        .stride = 1080 * 4,
+        .modifier = WAYCOMP_DRM_FORMAT_MOD_LINEAR
+    };
+
+    waycomp_damage_ring_t damage;
+    waycomp_damage_init(&damage, 1080, 2340);
+    waycomp_damage_reset(&damage);
+    waycomp_damage_add(&damage, 10, 20, 200, 300);
+
+    assert(waycomp_vk_bridge_submit_dmabuf(&bridge, &p, fence_pipe[0], &damage) == 0);
+
+    waycomp_ipc_header_t rx_hdr;
+    waycomp_msg_frame_commit_t rx_commit;
+    int rx_fds[WAYCOMP_MAX_FDS_PER_MSG];
+    size_t rx_fd_count = 0;
+    assert(waycomp_ipc_recv_msg(sv[1], &rx_hdr, &rx_commit, sizeof(rx_commit),
+                                rx_fds, WAYCOMP_MAX_FDS_PER_MSG, &rx_fd_count) == 0);
+    assert(rx_hdr.type == WAYCOMP_MSG_FRAME_COMMIT);
+    assert(rx_fd_count == 1);
+    assert(rx_commit.buffer_id != 0);
+    assert(rx_commit.damage_count == 1);
+    assert(rx_commit.damage[0].width == 200);
+    close(rx_fds[0]);
+
+    assert(waycomp_vk_bridge_release_buffer(&bridge, rx_commit.buffer_id, -1) == 0);
+
+    waycomp_vk_bridge_destroy(&bridge);
+    waycomp_diag_destroy(&diag);
+    close(dmabuf_pipe[0]);
+    close(dmabuf_pipe[1]);
+    close(fence_pipe[1]);
+    close(sv[0]);
+    close(sv[1]);
+}
+
+static void *worker_vk_submit(void *arg) {
+    waycomp_vk_bridge_t *bridge = (waycomp_vk_bridge_t *)arg;
+    int pfd[2];
+    assert(pipe(pfd) == 0);
+    waycomp_dmabuf_params_t p = {
+        .width = 640,
+        .height = 480,
+        .drm_fourcc = WAYCOMP_DRM_FORMAT_ARGB8888,
+        .num_planes = 1,
+    };
+    p.planes[0] = (waycomp_dmabuf_plane_t){
+        .fd = pfd[0],
+        .offset = 0,
+        .stride = 640 * 4,
+        .modifier = WAYCOMP_DRM_FORMAT_MOD_LINEAR
+    };
+    for (int i = 0; i < 60; i++) {
+        (void)waycomp_vk_bridge_submit_dmabuf(bridge, &p, -1, NULL);
+        (void)waycomp_vk_bridge_release_buffer(bridge, (uint64_t)((i % WAYCOMP_AHB_POOL_CAP) + 1), -1);
+    }
+    close(pfd[0]);
+    close(pfd[1]);
+    return NULL;
+}
+
+static void test_vk_bridge_multithreaded_tsan(void) {
+    setenv("WAYCOMP_ALLOW_SW_RENDER", "1", 1);
+    waycomp_diag_counters_t diag;
+    waycomp_diag_init(&diag, WAYCOMP_BACKEND_UNINITIALIZED, "init");
+
+    waycomp_vk_bridge_t bridge;
+    assert(waycomp_vk_bridge_init(&bridge, -1, &diag) == 0);
+
+    pthread_t t1, t2;
+    assert(pthread_create(&t1, NULL, worker_vk_submit, &bridge) == 0);
+    assert(pthread_create(&t2, NULL, worker_vk_submit, &bridge) == 0);
+    pthread_join(t1, NULL);
+    pthread_join(t2, NULL);
+
+    waycomp_vk_bridge_destroy(&bridge);
+    waycomp_diag_destroy(&diag);
+}
+
 int main(void) {
     test_ipc_roundtrip_with_scm_rights();
     test_ipc_rejects_bad_magic_and_truncation();
@@ -304,6 +409,8 @@ int main(void) {
     test_surface_double_buffer_and_fds();
     test_ahb_pool_exhaustion_and_overflow();
     test_multithreaded_diag_and_pool_tsan();
+    test_vk_bridge_submit_and_release();
+    test_vk_bridge_multithreaded_tsan();
     printf("All termux-waycomp C11 core & concurrency tests passed.\n");
     return 0;
 }
